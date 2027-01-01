@@ -1,11 +1,14 @@
 services:
   node:
-    image: ghcr.io/archive-at-home/archive-at-home/node:latest
+    # Docker Hub（通用 / NAS 面板可搜 archive-at-home-node）
+    image: 1235789gzy1/archive-at-home-node:latest
+    # 或使用 GitHub Container Registry (GHCR)：
+    # image: ghcr.io/archive-at-home/archive-at-home/node:latest
     volumes:
       - ./config.yaml:/config.yaml:ro  # Mount config file (read-only)
       - node_data:/data                # Persist SQLite database
     restart: unless-stopped
-    # Optional: expose dashboard
+    # Optional: expose local dashboard
     ports:
       - "8090:8090"
 
