@@ -34,9 +34,10 @@ const (
 	remoteConfigMaxSkew = 5 * time.Minute
 )
 
-// RemoteControlOptions configures zero-trust owner-signed remote parameter updates.
+// RemoteControlOptions configures remote parameter updates from the node owner.
 type RemoteControlOptions struct {
 	Enabled           bool
+	RequireSignature  bool
 	Secret            string
 	AllowCookieUpdate bool
 	DBPath            string
@@ -60,9 +61,10 @@ type Node struct {
 	gpCostWillingness    int  // Contributor-defined willingness to spend GP (1-5)
 	paused               bool // Owner-controlled pause switch
 	freeQuotaOnly        bool // Owner-controlled free-quota-only switch
-	remoteControlEnabled bool
-	remoteControlSecret  string
-	allowCookieUpdate    bool
+	remoteControlEnabled          bool
+	remoteControlRequireSignature bool
+	remoteControlSecret           string
+	allowCookieUpdate             bool
 	dbPath               string
 	persistedOverrides   config.RuntimeOverrides
 
@@ -96,9 +98,10 @@ func NewNodeWithRemoteControl(
 		gpCostWillingness:    gpCostWillingness,
 		paused:               rc.InitialPaused,
 		freeQuotaOnly:        rc.InitialFreeOnly,
-		remoteControlEnabled: rc.Enabled && rc.Secret != "",
-		remoteControlSecret:  rc.Secret,
-		allowCookieUpdate:    rc.AllowCookieUpdate,
+		remoteControlEnabled:          rc.Enabled && (!rc.RequireSignature || strings.TrimSpace(rc.Secret) != ""),
+		remoteControlRequireSignature: rc.RequireSignature,
+		remoteControlSecret:           strings.TrimSpace(rc.Secret),
+		allowCookieUpdate:             rc.AllowCookieUpdate,
 		dbPath:               rc.DBPath,
 		seenRequestIDs:       make(map[string]time.Time),
 		FatalCh:              make(chan struct{}),
@@ -297,12 +300,17 @@ func (n *Node) OnNodeConfigUpdate(ctx context.Context, upd *model.NodeConfigUpda
 
 	n.cfgMu.RLock()
 	enabled := n.remoteControlEnabled
+	requireSig := n.remoteControlRequireSignature
 	secret := n.remoteControlSecret
 	allowCookie := n.allowCookieUpdate
 	n.cfgMu.RUnlock()
 
-	if !enabled || secret == "" {
-		replyErr("remote control is disabled on this node (set remote_control.enabled: true and remote_control.secret in config.yaml)")
+	if !enabled {
+		replyErr("remote control is disabled on this node (set remote_control.enabled: true in config.yaml)")
+		return
+	}
+	if requireSig && secret == "" {
+		replyErr("remote control requires HMAC signature but remote_control.secret is empty")
 		return
 	}
 	if upd.RequestID == "" {
@@ -323,8 +331,8 @@ func (n *Node) OnNodeConfigUpdate(ctx context.Context, upd *model.NodeConfigUpda
 		return
 	}
 
-	// Cryptographic zero-trust verification using owner's local secret
-	if !model.VerifyConfigUpdateSignature(secret, upd) {
+	// Cryptographic zero-trust verification when require_signature is enabled
+	if requireSig && !model.VerifyConfigUpdateSignature(secret, upd) {
 		replyErr("invalid owner HMAC signature — rejected locally by node")
 		return
 	}
@@ -572,10 +580,11 @@ func (n *Node) buildNodeStatus() model.NodeStatus {
 		GPCostWillingness:    n.gpCostWillingness,
 		Paused:               n.paused,
 		FreeQuotaOnly:        n.freeQuotaOnly,
-		MaxGPCost:            &maxGP,
-		RemoteControlEnabled: n.remoteControlEnabled,
-		AllowCookieUpdate:    n.allowCookieUpdate,
-		SupportsGDataQuery:   true,
+		MaxGPCost:                     &maxGP,
+		RemoteControlEnabled:          n.remoteControlEnabled,
+		RemoteControlRequireSignature: n.remoteControlEnabled && n.remoteControlRequireSignature,
+		AllowCookieUpdate:             n.allowCookieUpdate,
+		SupportsGDataQuery:            true,
 	}
 	n.cfgMu.RUnlock()
 	return st

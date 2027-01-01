@@ -166,6 +166,7 @@ func main() {
 		effectiveWillingness,
 		node.RemoteControlOptions{
 			Enabled:           cfg.RemoteControl.Enabled,
+			RequireSignature:  cfg.RemoteControlRequiresSignature(),
 			Secret:            cfg.RemoteControl.Secret,
 			AllowCookieUpdate: cfg.RemoteControl.AllowCookieUpdate,
 			DBPath:            cfg.Database.Path,
@@ -175,7 +176,11 @@ func main() {
 	)
 	n.SetInitialOverrides(savedOv)
 	if cfg.RemoteControl.Enabled {
-		log.Printf("Zero-trust owner remote control ENABLED (allow_cookie_update=%v)", cfg.RemoteControl.AllowCookieUpdate)
+		mode := "account-bound (passwordless)"
+		if cfg.RemoteControlRequiresSignature() {
+			mode = "zero-trust HMAC-signed"
+		}
+		log.Printf("Owner remote control ENABLED (mode=%s, allow_cookie_update=%v)", mode, cfg.RemoteControl.AllowCookieUpdate)
 	}
 
 	// Start node

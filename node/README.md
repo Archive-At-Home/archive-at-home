@@ -54,7 +54,8 @@ dashboard:
   address: ":8090"
 
 remote_control:
-  enabled: false             # 零信任网页远程调参（仅节点主本人持有 secret）
+  enabled: false             # 官网 /account 远程热更新（留空 secret 即绑定账户免密模式）
+  require_signature: false
   secret: ""
   allow_cookie_update: false
 ```
@@ -75,7 +76,8 @@ remote_control:
 | `AAH_DB_PATH` | `database.path` | `/data/db.db` | SQLite 数据库路径 |
 | `AAH_DASHBOARD_ENABLED` | `dashboard.enabled` | `true` | 是否开启本地 Web 监控面板 |
 | `AAH_DASHBOARD_ADDR` | `dashboard.address` | `:8090` | 本地监控面板监听地址 |
-| `AAH_REMOTE_CONTROL_ENABLED` | `remote_control.enabled` | `false` | 是否开启官网 `/account` 远程调参 |
-| `AAH_REMOTE_CONTROL_SECRET` | `remote_control.secret` | 空 | 节点主本地 HMAC 密钥（至少 8 位） |
-| `AAH_REMOTE_CONTROL_ALLOW_COOKIE` | `remote_control.allow_cookie_update` | `false` | 是否允许网页端签名热更新 Cookie |
+| `AAH_REMOTE_CONTROL_ENABLED` | `remote_control.enabled` | `false` | 是否开启官网 `/account` 远程热更新 |
+| `AAH_REMOTE_CONTROL_REQUIRE_SIGNATURE` | `remote_control.require_signature` | 自动 | `false` 或留空 `secret` 为绑定账户免密模式；`true` 强制本地签名 |
+| `AAH_REMOTE_CONTROL_SECRET` | `remote_control.secret` | 空 | 零信任签名模式密钥（至少 8 位，免密模式留空） |
+| `AAH_REMOTE_CONTROL_ALLOW_COOKIE` | `remote_control.allow_cookie_update` | `false` | 是否允许网页端热更新 Cookie |
 | `CONFIG_PATH` | `-config` 参数 | 自动查找 | 自定义 `config.yaml` 路径 |

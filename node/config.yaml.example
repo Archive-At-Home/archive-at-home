@@ -47,12 +47,13 @@ dashboard:
   address: ":8090"
 
 remote_control:
-  # Optional zero-trust remote config updates from the official website (/account -> My Nodes).
-  # The control secret stays ONLY on your node and in your browser (never sent to the server).
-  # Even platform administrators cannot modify your node parameters without this secret.
+  # Optional remote config updates from the official website (/account -> My Nodes).
+  # - Leave secret empty (or require_signature: false) for account-bound passwordless mode (trusts your bound TG account).
+  # - Set a secret (>=8 chars) for zero-trust HMAC mode (even platform admins cannot modify your node).
   enabled: false
+  require_signature: false
 
-  # Owner-only HMAC secret (at least 8 characters when enabled: true)
+  # Optional owner-only HMAC secret (at least 8 characters when require_signature is true)
   secret: ""
 
   # Keep false unless you explicitly want to hot-update ehentai.cookie from the web panel

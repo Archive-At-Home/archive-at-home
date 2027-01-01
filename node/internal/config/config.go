@@ -50,9 +50,10 @@ type Config struct {
 	} `yaml:"dashboard"`
 
 	RemoteControl struct {
-		Enabled           bool   `yaml:"enabled"`             // Opt-in zero-trust remote config updates from node owner
-		Secret            string `yaml:"secret"`              // Owner-only local HMAC secret (NEVER sent to server)
-		AllowCookieUpdate bool   `yaml:"allow_cookie_update"` // Opt-in permission for signed remote cookie hot-reload
+		Enabled           bool   `yaml:"enabled"`             // Opt-in remote config updates from node owner (/account)
+		RequireSignature  *bool  `yaml:"require_signature"`   // Optional: nil/auto (true when secret is set, false when secret is empty for account-bound mode)
+		Secret            string `yaml:"secret"`              // Optional owner-only local HMAC secret (leave empty for account-bound passwordless mode)
+		AllowCookieUpdate bool   `yaml:"allow_cookie_update"` // Opt-in permission for remote cookie hot-reload
 	} `yaml:"remote_control"`
 }
 
@@ -155,9 +156,12 @@ dashboard:
   enabled: true
   address: ":8090"
 
-# 可选：启用节点主官网远程调参（零信任 HMAC-SHA256，仅节点主本人持有 secret）
+# 可选：启用节点主官网远程调参（/account -> 我的节点）
+# - 留空 secret（或 require_signature: false）：绑定账户免密模式，直接信任绑定的 TG 账号身份
+# - 填入 secret（≥8位）：零信任 HMAC 签名模式，连管理员也无法代改
 remote_control:
   enabled: false
+  require_signature: false
   secret: ""
   allow_cookie_update: false
 `, DefaultServerURL, dbPath)
@@ -290,6 +294,13 @@ func LoadFromEnv() (*Config, error) {
 		}
 		cfg.RemoteControl.Enabled = b
 	}
+	if v := strings.TrimSpace(os.Getenv("AAH_REMOTE_CONTROL_REQUIRE_SIGNATURE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AAH_REMOTE_CONTROL_REQUIRE_SIGNATURE: %w", err)
+		}
+		cfg.RemoteControl.RequireSignature = &b
+	}
 	cfg.RemoteControl.Secret = strings.TrimSpace(os.Getenv("AAH_REMOTE_CONTROL_SECRET"))
 	if v := strings.TrimSpace(os.Getenv("AAH_REMOTE_CONTROL_ALLOW_COOKIE")); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -371,10 +382,20 @@ func validateConfig(cfg *Config) error {
 	if cfg.Task.GPCostWillingness < 1 || cfg.Task.GPCostWillingness > 5 {
 		return fmt.Errorf("task.gp_cost_willingness must be between 1 and 5")
 	}
-	if cfg.RemoteControl.Enabled && len(cfg.RemoteControl.Secret) < 8 {
-		return fmt.Errorf("remote_control.secret must be at least 8 characters when remote_control.enabled is true")
+	if cfg.RemoteControl.Enabled && cfg.RemoteControlRequiresSignature() && len(cfg.RemoteControl.Secret) < 8 {
+		return fmt.Errorf("remote_control.secret must be at least 8 characters when remote_control.require_signature is enabled")
 	}
 	return nil
+}
+
+// RemoteControlRequiresSignature reports whether remote config updates must carry an HMAC-SHA256 signature.
+// When require_signature is omitted, signature verification is automatically enabled if secret is non-empty,
+// and disabled (account-bound passwordless mode) if secret is empty.
+func (c *Config) RemoteControlRequiresSignature() bool {
+	if c.RemoteControl.RequireSignature != nil {
+		return *c.RemoteControl.RequireSignature
+	}
+	return strings.TrimSpace(c.RemoteControl.Secret) != ""
 }
 
 // Load reads the configuration from a YAML file

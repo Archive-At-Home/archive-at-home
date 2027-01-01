@@ -51,15 +51,16 @@ type TaskResult struct {
 
 // NodeStatus is periodically reported by a node to the server.
 type NodeStatus struct {
-	HaveFreeQuota        bool `json:"have_free_quota"`
-	GPBalance            int  `json:"gp_balance"`
-	GPCostWillingness    int  `json:"gp_cost_willingness"` // 1-5, only used for GP task ordering
-	Paused               bool `json:"paused,omitempty"`
-	FreeQuotaOnly        bool `json:"free_quota_only,omitempty"`
-	MaxGPCost            *int `json:"max_gp_cost,omitempty"`
-	RemoteControlEnabled bool `json:"remote_control_enabled,omitempty"`
-	AllowCookieUpdate    bool `json:"allow_cookie_update,omitempty"`
-	SupportsGDataQuery   bool `json:"supports_gdata_query,omitempty"`
+	HaveFreeQuota                 bool `json:"have_free_quota"`
+	GPBalance                     int  `json:"gp_balance"`
+	GPCostWillingness             int  `json:"gp_cost_willingness"` // 1-5, only used for GP task ordering
+	Paused                        bool `json:"paused,omitempty"`
+	FreeQuotaOnly                 bool `json:"free_quota_only,omitempty"`
+	MaxGPCost                     *int `json:"max_gp_cost,omitempty"`
+	RemoteControlEnabled          bool `json:"remote_control_enabled,omitempty"`
+	RemoteControlRequireSignature bool `json:"remote_control_require_signature"`
+	AllowCookieUpdate             bool `json:"allow_cookie_update,omitempty"`
+	SupportsGDataQuery            bool `json:"supports_gdata_query,omitempty"`
 }
 
 // GDataQuery requests the node to fetch public E-Hentai gdata metadata as a failover relay.
@@ -90,7 +91,7 @@ type NodeConfigUpdate struct {
 	GPCostWillingness *int    `json:"gp_cost_willingness,omitempty"`
 	MaxGPCost         *int    `json:"max_gp_cost,omitempty"`
 	Cookie            *string `json:"cookie,omitempty"`
-	Signature         string  `json:"signature"`
+	Signature         string  `json:"signature,omitempty"`
 }
 
 // NodeConfigAck reports the result of applying a NodeConfigUpdate back to the server.
