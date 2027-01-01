@@ -17,5 +17,6 @@ services:
     #   AAH_NODE_SIGNATURE: "base64-signature"
     #   AAH_EHENTAI_COOKIE: "ipb_member_id=...; ipb_pass_hash=...; igneous=..."
     #   AAH_MAX_GP_COST: "-1" # 0=仅免费模式
+    #   AAH_EHENTAI_PROXY: "http://192.168.1.1:7890" # 可选：仅代理 EH 请求（支持 http/https/socks5/socks5h）
     ports:
       - "8090:8090" # 可选：本地监控面板

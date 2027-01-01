@@ -19,9 +19,12 @@ ehentai:
   cookie: ""
 
   # Maximum GP cost per day
-  # Set to -1 for unlimited
-  # This helps control daily spending
+  # Set to -1 for unlimited, 0 for free-quota-only
   max_gp_cost: -1
+
+  # Optional proxy URL used ONLY for E-Hentai / ExHentai requests (does not affect WebSocket to server)
+  # Supports http://, https://, socks5://, socks5h:// (with optional user:pass@), leave empty for direct
+  proxy: ""
 
 database:
   # SQLite database path for storing parse logs

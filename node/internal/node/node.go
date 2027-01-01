@@ -221,7 +221,7 @@ func (n *Node) OnGDataQuery(ctx context.Context, q *model.GDataQuery) {
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := n.ehClient.NewPublicHTTPClient(10 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		res.Error = fmt.Sprintf("http request failed: %v", err)

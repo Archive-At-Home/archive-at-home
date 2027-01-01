@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,6 +33,7 @@ type Config struct {
 	EHentai struct {
 		Cookie    string `yaml:"cookie"`      // EHentai cookie (ipb_member_id=xxx; ipb_pass_hash=xxx; optionally igneous=xxx)
 		MaxGPCost int    `yaml:"max_gp_cost"` // Maximum GP cost per day (-1 for unlimited, 0 for free-quota-only)
+		Proxy     string `yaml:"proxy"`       // Optional proxy URL for E-Hentai/ExHentai only (http://, https://, socks5://, socks5h://)
 	} `yaml:"ehentai"`
 
 	Task struct {
@@ -139,6 +141,8 @@ ehentai:
   cookie: ""
   # 每日 GP 消耗上限：-1=不限制，0=仅使用免费配额（不消耗 GP）
   max_gp_cost: -1
+  # 可选：仅用于访问 E-Hentai / ExHentai 的代理，支持 http://、https://、socks5://、socks5h://（可带 user:pass@），留空直连
+  proxy: ""
 
 task:
   # GP 消耗意愿（1-5），越高越优先被分配 GP 任务
@@ -238,6 +242,7 @@ func LoadFromEnv() (*Config, error) {
 		cfg.Server.URL = DefaultServerURL
 	}
 	cfg.EHentai.Cookie = strings.TrimSpace(os.Getenv("AAH_EHENTAI_COOKIE"))
+	cfg.EHentai.Proxy = strings.TrimSpace(os.Getenv("AAH_EHENTAI_PROXY"))
 	cfg.EHentai.MaxGPCost = -1
 	if v := strings.TrimSpace(os.Getenv("AAH_MAX_GP_COST")); v != "" {
 		n, err := strconv.Atoi(v)
@@ -318,6 +323,10 @@ func validateConfig(cfg *Config) error {
 	cfg.Node.Signature = strings.TrimSpace(cfg.Node.Signature)
 	cfg.Server.URL = strings.TrimSpace(cfg.Server.URL)
 	cfg.EHentai.Cookie = strings.TrimSpace(cfg.EHentai.Cookie)
+	cfg.EHentai.Proxy = strings.TrimSpace(cfg.EHentai.Proxy)
+	if cfg.EHentai.Proxy == "" {
+		cfg.EHentai.Proxy = strings.TrimSpace(os.Getenv("AAH_EHENTAI_PROXY"))
+	}
 	cfg.Database.Path = strings.TrimSpace(cfg.Database.Path)
 	cfg.Dashboard.Address = strings.TrimSpace(cfg.Dashboard.Address)
 	cfg.RemoteControl.Secret = strings.TrimSpace(cfg.RemoteControl.Secret)
@@ -347,6 +356,17 @@ func validateConfig(cfg *Config) error {
 	}
 	if isPlaceholder(cfg.EHentai.Cookie, "your-ehentai-cookie") {
 		return fmt.Errorf("%w: ehentai.cookie is required", ErrConfigNeedsSetup)
+	}
+	if cfg.EHentai.Proxy != "" {
+		u, err := url.Parse(cfg.EHentai.Proxy)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("invalid ehentai.proxy URL %q (expected e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080)", cfg.EHentai.Proxy)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return fmt.Errorf("unsupported ehentai.proxy scheme %q (supported: http, https, socks5, socks5h)", u.Scheme)
+		}
 	}
 	if cfg.Task.GPCostWillingness < 1 || cfg.Task.GPCostWillingness > 5 {
 		return fmt.Errorf("task.gp_cost_willingness must be between 1 and 5")

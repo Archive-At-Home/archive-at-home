@@ -144,10 +144,11 @@ func main() {
 		}
 	}
 
-	// Create EHentai client
-	ehClient, err := ehentai.NewClient(
+	// Create EHentai client (with optional dedicated E-Hentai proxy)
+	ehClient, err := ehentai.NewClientWithProxy(
 		effectiveCookie,
 		effectiveMaxGP,
+		cfg.EHentai.Proxy,
 		db,
 	)
 	if err != nil {

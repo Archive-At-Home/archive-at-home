@@ -32,6 +32,7 @@ node:
 ehentai:
   cookie: "ipb_member_id=...; ipb_pass_hash=...; igneous=..."
   max_gp_cost: -1            # 每日 GP 上限：-1=不限，0=仅使用免费配额（不耗 GP）
+  proxy: ""                  # 可选：仅用于访问 E-Hentai 的代理（http/https/socks5/socks5h），留空直连
 
 task:
   gp_cost_willingness: 3     # GP 消耗意愿（1-5），越高越优先分配 GP 任务
@@ -57,7 +58,7 @@ remote_control:
 
 1. **单目录挂载（爱快 / 群晖 / 飞牛最推荐）**：只需将宿主机任意目录映射到容器 **`/data`**。首次启动若未检测到配置文件，会自动生成 **`/data/config.yaml`** 模板并静默等待（不崩溃重启），编辑填入凭证保存后 10 秒内自动上线！
 2. **单文件 / 独立配置目录挂载**：将宿主机 `config.yaml` 映射到 **`/config.yaml`**（或目录映射到 **`/config`**）。
-3. **纯环境变量（免配置文件）**：挂载 `/data` 持久化数据库，直接在容器面板填入 `AAH_NODE_ID`、`AAH_NODE_SIGNATURE`、`AAH_EHENTAI_COOKIE`（可选 `AAH_MAX_GP_COST=0` 开启仅免费模式、`AAH_GP_WILLINGNESS=3`）。
+3. **纯环境变量（免配置文件）**：挂载 `/data` 持久化数据库，直接在容器面板填入 `AAH_NODE_ID`、`AAH_NODE_SIGNATURE`、`AAH_EHENTAI_COOKIE`（可选 `AAH_EHENTAI_PROXY`、`AAH_MAX_GP_COST=0`、`AAH_GP_WILLINGNESS=3`）。
 
 使用 Docker Compose（参考 [`docker-compose.yml`](./docker-compose.yml)）：
 

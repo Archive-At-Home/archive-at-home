@@ -45,6 +45,7 @@ var (
 type Client struct {
 	baseURL    string
 	jar        *cookiejar.Jar
+	transport  *http.Transport
 	httpClient *http.Client
 	db         *database.DB
 
@@ -76,7 +77,47 @@ type Client struct {
 // ErrIgneousRevoked is returned through doRequest. The caller should
 // trigger a graceful shutdown when this error is received — re-acquiring igneous has
 // already been tried (or the value was manually configured).
+// BuildHTTPTransport builds an *http.Transport configured with an optional E-Hentai proxy.
+// Supports http://, https://, socks5://, and socks5h:// (normalized to Go's socks5:// which resolves DNS remotely).
+func BuildHTTPTransport(rawProxy string) (*http.Transport, string, error) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var tr *http.Transport
+	if ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+
+	cleaned := strings.TrimSpace(rawProxy)
+	if cleaned == "" {
+		return tr, "", nil
+	}
+
+	parsed, err := url.Parse(cleaned)
+	if err != nil || parsed.Host == "" {
+		return nil, "", fmt.Errorf("invalid ehentai proxy URL: %q", cleaned)
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "socks5":
+		parsed.Scheme = strings.ToLower(parsed.Scheme)
+	case "socks5h":
+		// Go's stdlib net/http SOCKS5 dialer already delegates hostname resolution to the SOCKS5 server.
+		parsed.Scheme = "socks5"
+	default:
+		return nil, "", fmt.Errorf("unsupported ehentai proxy scheme %q (use http, https, socks5, or socks5h)", parsed.Scheme)
+	}
+
+	tr.Proxy = http.ProxyURL(parsed)
+	return tr, parsed.Redacted(), nil
+}
+
+// NewClient creates a new EHentai client without an explicit proxy (falls back to environment proxy if set).
 func NewClient(cookieStr string, maxGPCost int, db *database.DB) (*Client, error) {
+	return NewClientWithProxy(cookieStr, maxGPCost, "", db)
+}
+
+// NewClientWithProxy creates a new EHentai client with an optional dedicated proxy URL for E-Hentai/ExHentai.
+func NewClientWithProxy(cookieStr string, maxGPCost int, proxyURL string, db *database.DB) (*Client, error) {
 	var memberID, passHash, configIgneous string
 
 	configCookies, _ := http.ParseCookie(cookieStr)
@@ -95,17 +136,27 @@ func NewClient(cookieStr string, maxGPCost int, db *database.DB) (*Client, error
 		return nil, fmt.Errorf("cookie must contain ipb_member_id and ipb_pass_hash")
 	}
 
-	baseURL, jar, err := detectBaseURL(memberID, passHash, configIgneous)
+	transport, redactedProxy, err := BuildHTTPTransport(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if redactedProxy != "" {
+		log.Printf("E-Hentai proxy enabled: %s", redactedProxy)
+	}
+
+	baseURL, jar, err := detectBaseURL(memberID, passHash, configIgneous, transport)
 	if err != nil {
 		return nil, err
 	}
 
 	c := &Client{
-		baseURL: baseURL,
-		jar:     jar,
+		baseURL:   baseURL,
+		jar:       jar,
+		transport: transport,
 		httpClient: &http.Client{
-			Jar:     jar,
-			Timeout: HTTPTimeout,
+			Jar:       jar,
+			Transport: transport,
+			Timeout:   HTTPTimeout,
 		},
 		db:        db,
 		maxGPCost: maxGPCost,
@@ -118,7 +169,18 @@ func NewClient(cookieStr string, maxGPCost int, db *database.DB) (*Client, error
 	return c, nil
 }
 
-func detectBaseURL(memberID, passHash, configIgneous string) (string, *cookiejar.Jar, error) {
+// NewPublicHTTPClient returns a cookie-free HTTP client that shares the node's E-Hentai proxy transport.
+func (c *Client) NewPublicHTTPClient(timeout time.Duration) *http.Client {
+	c.mu.RLock()
+	tr := c.transport
+	c.mu.RUnlock()
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+}
+
+func detectBaseURL(memberID, passHash, configIgneous string, transport *http.Transport) (string, *cookiejar.Jar, error) {
 	eURL, _ := url.Parse(BaseURL)
 	homeURL := BaseURL + "/home.php"
 
@@ -128,13 +190,13 @@ func detectBaseURL(memberID, passHash, configIgneous string) (string, *cookiejar
 	}
 
 	// Step 1: try e-hentai.org — star cookie indicates donor access
-	if jar := probe(eURL, homeURL, "star", authCookies); jar != nil {
+	if jar := probe(eURL, homeURL, "star", authCookies, transport); jar != nil {
 		log.Print("detected e-hentai.org (star cookie found)")
 		return BaseURL, jar, nil
 	}
 
 	// Step 2: try exhentai.org with only ipb_member_id + ipb_pass_hash
-	if jar := probe(exURL, ExBaseURL, "igneous", authCookies); jar != nil {
+	if jar := probe(exURL, ExBaseURL, "igneous", authCookies, transport); jar != nil {
 		log.Print("detected exhentai.org (igneous acquired automatically)")
 		// exhentai.org doesn't expose balance; RefreshStatus hits e-hentai.org
 		jar.SetCookies(eURL, authCookies)
@@ -148,7 +210,7 @@ func detectBaseURL(memberID, passHash, configIgneous string) (string, *cookiejar
 
 	// Step 4: retry exhentai with the manually configured igneous
 	allCookies := append(authCookies, &http.Cookie{Name: "igneous", Value: configIgneous})
-	jar := probe(exURL, ExBaseURL, "igneous", allCookies)
+	jar := probe(exURL, ExBaseURL, "igneous", allCookies, transport)
 	if jar == nil {
 		return "", nil, fmt.Errorf("the igneous cookie provided in the config is invalid (exhentai returned 'mystery')")
 	}
@@ -161,11 +223,11 @@ func detectBaseURL(memberID, passHash, configIgneous string) (string, *cookiejar
 // response contains a cookie named checkName with a non-empty, non-"mystery"
 // value, it returns the temp jar (which holds all cookies from the probe).
 // On failure returns nil.
-func probe(jarURL *url.URL, headURL, checkName string, cookies []*http.Cookie) *cookiejar.Jar {
+func probe(jarURL *url.URL, headURL, checkName string, cookies []*http.Cookie, transport *http.Transport) *cookiejar.Jar {
 	tempJar, _ := cookiejar.New(nil)
 	tempJar.SetCookies(jarURL, cookies)
 
-	client := &http.Client{Jar: tempJar, Timeout: HTTPTimeout}
+	client := &http.Client{Jar: tempJar, Transport: transport, Timeout: HTTPTimeout}
 	resp, err := client.Head(headURL)
 	if err != nil {
 		return nil
@@ -255,7 +317,11 @@ func (c *Client) UpdateCookie(cookieStr string) error {
 		return fmt.Errorf("cookie must contain ipb_member_id and ipb_pass_hash")
 	}
 
-	baseURL, jar, err := detectBaseURL(memberID, passHash, configIgneous)
+	c.mu.RLock()
+	tr := c.transport
+	c.mu.RUnlock()
+
+	baseURL, jar, err := detectBaseURL(memberID, passHash, configIgneous, tr)
 	if err != nil {
 		return err
 	}
@@ -264,8 +330,9 @@ func (c *Client) UpdateCookie(cookieStr string) error {
 	c.baseURL = baseURL
 	c.jar = jar
 	c.httpClient = &http.Client{
-		Jar:     jar,
-		Timeout: HTTPTimeout,
+		Jar:       jar,
+		Transport: tr,
+		Timeout:   HTTPTimeout,
 	}
 	c.mu.Unlock()
 	return nil
