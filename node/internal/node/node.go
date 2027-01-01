@@ -1,13 +1,18 @@
 package node
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/Archive-At-Home/archive-at-home/node/internal/config"
 	"github.com/Archive-At-Home/archive-at-home/node/internal/dashboard"
 	"github.com/Archive-At-Home/archive-at-home/node/internal/database"
 	"github.com/Archive-At-Home/archive-at-home/node/internal/ehentai"
@@ -24,36 +29,90 @@ const (
 
 	// Status refresh interval
 	StatusRefreshInterval = 5 * time.Minute
+
+	// Anti-replay timestamp tolerance for signed remote config commands
+	remoteConfigMaxSkew = 5 * time.Minute
 )
+
+// RemoteControlOptions configures zero-trust owner-signed remote parameter updates.
+type RemoteControlOptions struct {
+	Enabled           bool
+	Secret            string
+	AllowCookieUpdate bool
+	DBPath            string
+	InitialPaused     bool
+	InitialFreeOnly   bool
+}
 
 // Node represents a worker node
 type Node struct {
-	nodeID            string
-	signature         string
-	serverURL         string
-	ehClient          *ehentai.Client
-	db                *database.DB
-	wsClient          *ws.Client
-	taskQueue         chan *model.TaskAssignment
-	wg                sync.WaitGroup
-	dashboard         *dashboard.Dashboard
-	gpCostWillingness int           // Contributor-defined willingness to spend GP (1-5)
-	FatalCh           chan struct{} // Closed when a fatal error (e.g. igneous revoked) occurs
+	nodeID    string
+	signature string
+	serverURL string
+	ehClient  *ehentai.Client
+	db        *database.DB
+	wsClient  *ws.Client
+	taskQueue chan *model.TaskAssignment
+	wg        sync.WaitGroup
+	dashboard *dashboard.Dashboard
+
+	cfgMu                sync.RWMutex
+	gpCostWillingness    int  // Contributor-defined willingness to spend GP (1-5)
+	paused               bool // Owner-controlled pause switch
+	freeQuotaOnly        bool // Owner-controlled free-quota-only switch
+	remoteControlEnabled bool
+	remoteControlSecret  string
+	allowCookieUpdate    bool
+	dbPath               string
+	persistedOverrides   config.RuntimeOverrides
+
+	replayMu       sync.Mutex
+	seenRequestIDs map[string]time.Time
+
+	FatalCh chan struct{} // Closed when a fatal error (e.g. igneous revoked) occurs
 }
 
 // NewNode creates a new worker node
 func NewNode(nodeID, signature, serverURL string, ehClient *ehentai.Client, db *database.DB, maxGPCost, gpCostWillingness int) *Node {
+	return NewNodeWithRemoteControl(nodeID, signature, serverURL, ehClient, db, maxGPCost, gpCostWillingness, RemoteControlOptions{})
+}
+
+// NewNodeWithRemoteControl creates a worker node with optional zero-trust remote control.
+func NewNodeWithRemoteControl(
+	nodeID, signature, serverURL string,
+	ehClient *ehentai.Client,
+	db *database.DB,
+	maxGPCost, gpCostWillingness int,
+	rc RemoteControlOptions,
+) *Node {
 	return &Node{
-		nodeID:            nodeID,
-		signature:         signature,
-		serverURL:         serverURL,
-		ehClient:          ehClient,
-		db:                db,
-		taskQueue:         make(chan *model.TaskAssignment, TaskQueueSize),
-		dashboard:         dashboard.NewDashboard(nodeID, serverURL, maxGPCost),
-		gpCostWillingness: gpCostWillingness,
-		FatalCh:           make(chan struct{}),
+		nodeID:               nodeID,
+		signature:            signature,
+		serverURL:            serverURL,
+		ehClient:             ehClient,
+		db:                   db,
+		taskQueue:            make(chan *model.TaskAssignment, TaskQueueSize),
+		dashboard:            dashboard.NewDashboard(nodeID, serverURL, maxGPCost),
+		gpCostWillingness:    gpCostWillingness,
+		paused:               rc.InitialPaused,
+		freeQuotaOnly:        rc.InitialFreeOnly,
+		remoteControlEnabled: rc.Enabled && rc.Secret != "",
+		remoteControlSecret:  rc.Secret,
+		allowCookieUpdate:    rc.AllowCookieUpdate,
+		dbPath:               rc.DBPath,
+		seenRequestIDs:       make(map[string]time.Time),
+		FatalCh:              make(chan struct{}),
 	}
+}
+
+// SetInitialOverrides seeds the in-memory persisted override struct so partial updates preserve previous fields.
+func (n *Node) SetInitialOverrides(ov *config.RuntimeOverrides) {
+	if ov == nil {
+		return
+	}
+	n.cfgMu.Lock()
+	n.persistedOverrides = *ov
+	n.cfgMu.Unlock()
 }
 
 // Start connects to the server and starts processing tasks
@@ -124,6 +183,247 @@ func (n *Node) OnTaskAssignment(ctx context.Context, task *model.TaskAssignment)
 	}
 }
 
+// OnGDataQuery handles a lightweight public E-Hentai gdata metadata query
+// used by the server as a failover when its primary gdata proxy is unavailable.
+// Uses a cookie-free public HTTP request (does not consume node GP or cookies).
+func (n *Node) OnGDataQuery(ctx context.Context, q *model.GDataQuery) {
+	res := &model.GDataResult{
+		RequestID: q.RequestID,
+		NodeID:    n.nodeID,
+	}
+	send := func() {
+		if err := n.wsClient.SendGDataResult(res); err != nil {
+			n.logf("failed to send GDATA_RESULT req=%s: %v", q.RequestID, err)
+		}
+	}
+
+	gid, err := strconv.Atoi(q.GalleryID)
+	if err != nil || gid <= 0 {
+		res.Error = "invalid gallery id"
+		send()
+		return
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"method":    "gdata",
+		"gidlist":   [][]any{{gid, q.GalleryKey}},
+		"namespace": 1,
+	})
+
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.e-hentai.org/api.php", bytes.NewReader(payload))
+	if err != nil {
+		res.Error = err.Error()
+		send()
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		res.Error = fmt.Sprintf("http request failed: %v", err)
+		send()
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		res.Error = fmt.Sprintf("api status code: %d", resp.StatusCode)
+		send()
+		return
+	}
+
+	var parsed struct {
+		Gmetadata []struct {
+			Posted   string `json:"posted"`
+			Filesize int64  `json:"filesize"`
+			Error    string `json:"error"`
+		} `json:"gmetadata"`
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		res.Error = fmt.Sprintf("decode json failed: %v", err)
+		send()
+		return
+	}
+	if parsed.Error != "" {
+		res.Error = fmt.Sprintf("api returned error: %s", parsed.Error)
+		send()
+		return
+	}
+	if len(parsed.Gmetadata) == 0 {
+		res.Error = "api returned error: empty metadata"
+		send()
+		return
+	}
+	meta := parsed.Gmetadata[0]
+	if meta.Error != "" {
+		res.Error = fmt.Sprintf("api returned error: %s", meta.Error)
+		send()
+		return
+	}
+	postedUnix, err := strconv.ParseInt(meta.Posted, 10, 64)
+	if err != nil || postedUnix <= 0 {
+		res.Error = fmt.Sprintf("invalid posted timestamp: %s", meta.Posted)
+		send()
+		return
+	}
+
+	res.Success = true
+	res.Posted = postedUnix
+	res.Filesize = meta.Filesize
+	send()
+}
+
+// OnNodeConfigUpdate verifies an owner-signed NODE_CONFIG_UPDATE with local remote_control.secret
+// and hot-applies permitted runtime parameter changes.
+func (n *Node) OnNodeConfigUpdate(ctx context.Context, upd *model.NodeConfigUpdate) {
+	ack := &model.NodeConfigAck{
+		RequestID: upd.RequestID,
+		NodeID:    n.nodeID,
+	}
+
+	replyErr := func(msg string) {
+		ack.Success = false
+		ack.Error = msg
+		n.logf("rejected remote config update req=%s: %s", upd.RequestID, msg)
+		if err := n.wsClient.SendNodeConfigAck(ack); err != nil {
+			n.logf("failed to send NODE_CONFIG_ACK: %v", err)
+		}
+	}
+
+	n.cfgMu.RLock()
+	enabled := n.remoteControlEnabled
+	secret := n.remoteControlSecret
+	allowCookie := n.allowCookieUpdate
+	n.cfgMu.RUnlock()
+
+	if !enabled || secret == "" {
+		replyErr("remote control is disabled on this node (set remote_control.enabled: true and remote_control.secret in config.yaml)")
+		return
+	}
+	if upd.RequestID == "" {
+		replyErr("missing request_id")
+		return
+	}
+	if upd.NodeID != "" && upd.NodeID != n.nodeID {
+		replyErr("node_id mismatch")
+		return
+	}
+	upd.NodeID = n.nodeID
+
+	// Anti-replay: timestamp window check
+	now := time.Now()
+	diff := now.Sub(time.Unix(upd.Timestamp, 0))
+	if diff < -remoteConfigMaxSkew || diff > remoteConfigMaxSkew {
+		replyErr("request timestamp expired or skewed (>5m)")
+		return
+	}
+
+	// Cryptographic zero-trust verification using owner's local secret
+	if !model.VerifyConfigUpdateSignature(secret, upd) {
+		replyErr("invalid owner HMAC signature — rejected locally by node")
+		return
+	}
+
+	// Anti-replay: request_id deduplication
+	n.replayMu.Lock()
+	cutoff := now.Add(-10 * time.Minute)
+	for id, ts := range n.seenRequestIDs {
+		if ts.Before(cutoff) {
+			delete(n.seenRequestIDs, id)
+		}
+	}
+	if _, exists := n.seenRequestIDs[upd.RequestID]; exists {
+		n.replayMu.Unlock()
+		replyErr("replayed request_id")
+		return
+	}
+	n.seenRequestIDs[upd.RequestID] = now
+	n.replayMu.Unlock()
+
+	// Validate parameter bounds before mutating anything
+	if upd.GPCostWillingness != nil && (*upd.GPCostWillingness < 1 || *upd.GPCostWillingness > 5) {
+		replyErr("gp_cost_willingness must be between 1 and 5")
+		return
+	}
+	if upd.MaxGPCost != nil && *upd.MaxGPCost < -1 {
+		replyErr("max_gp_cost must be -1 (unlimited) or >= 0")
+		return
+	}
+	if upd.Cookie != nil && *upd.Cookie != "" && !allowCookie {
+		replyErr("remote cookie update is disabled on this node (set remote_control.allow_cookie_update: true in config.yaml to opt in)")
+		return
+	}
+
+	// Apply cookie hot-swap first (validates against E-Hentai/ExHentai before saving)
+	if upd.Cookie != nil && *upd.Cookie != "" {
+		if err := n.ehClient.UpdateCookie(*upd.Cookie); err != nil {
+			replyErr("cookie validation failed: " + err.Error())
+			return
+		}
+		n.logf("remote config: hot-reloaded E-Hentai cookie (req=%s)", upd.RequestID)
+	}
+
+	n.cfgMu.Lock()
+	if upd.Paused != nil {
+		n.paused = *upd.Paused
+		v := *upd.Paused
+		n.persistedOverrides.Paused = &v
+	}
+	if upd.FreeQuotaOnly != nil {
+		n.freeQuotaOnly = *upd.FreeQuotaOnly
+		v := *upd.FreeQuotaOnly
+		n.persistedOverrides.FreeQuotaOnly = &v
+	}
+	if upd.GPCostWillingness != nil {
+		n.gpCostWillingness = *upd.GPCostWillingness
+		v := *upd.GPCostWillingness
+		n.persistedOverrides.GPCostWillingness = &v
+	}
+	if upd.MaxGPCost != nil {
+		n.ehClient.SetMaxGPCost(*upd.MaxGPCost)
+		n.dashboard.UpdateMaxGPCost(*upd.MaxGPCost)
+		v := *upd.MaxGPCost
+		n.persistedOverrides.MaxGPCost = &v
+	}
+	if upd.Cookie != nil && *upd.Cookie != "" {
+		v := *upd.Cookie
+		n.persistedOverrides.Cookie = &v
+	}
+	n.persistedOverrides.UpdatedAt = now.Unix()
+	ovCopy := n.persistedOverrides
+	dbPath := n.dbPath
+	n.cfgMu.Unlock()
+
+	persistNote := ""
+	if dbPath != "" {
+		if err := config.SaveOverrides(dbPath, &ovCopy); err != nil {
+			n.logf("warning: failed to persist node_overrides.json: %v", err)
+			persistNote = " (applied in memory; failed to persist to disk)"
+		} else {
+			persistNote = " (persisted to data/node_overrides.json)"
+		}
+	}
+
+	// Refresh EH status immediately so max_gp_cost / cookie changes take effect right away
+	_ = n.ehClient.RefreshStatus()
+	st := n.buildNodeStatus()
+	_ = n.wsClient.SendNodeStatusDetail(st)
+
+	ack.Success = true
+	ack.Message = "node configuration updated and verified locally" + persistNote
+	ack.Status = &st
+	n.logf("applied owner-signed remote config update req=%s (paused=%v, freeOnly=%v, willingness=%d, maxGP=%d)",
+		upd.RequestID, st.Paused, st.FreeQuotaOnly, st.GPCostWillingness, n.ehClient.GetMaxGPCost())
+	if err := n.wsClient.SendNodeConfigAck(ack); err != nil {
+		n.logf("failed to send NODE_CONFIG_ACK: %v", err)
+	}
+}
+
 // OnConnected handles WebSocket connection established
 func (n *Node) OnConnected() {
 	n.logf("connected to server")
@@ -159,6 +459,20 @@ func (n *Node) taskProcessor(ctx context.Context) {
 }
 
 func (n *Node) processTask(task *model.TaskAssignment) {
+	n.cfgMu.RLock()
+	isPaused := n.paused
+	n.cfgMu.RUnlock()
+	if isPaused {
+		n.logf("node is paused by owner, declining task %s as retriable", task.TraceID)
+		_ = n.wsClient.SendTaskResult(&model.TaskResult{
+			TraceID:   task.TraceID,
+			Success:   false,
+			Retriable: true,
+			Error:     "node is paused by owner",
+		})
+		return
+	}
+
 	n.logf("processing task %s (gallery=%s)", task.TraceID, task.GalleryID)
 
 	// Download the archive
@@ -248,15 +562,35 @@ func (n *Node) logf(format string, args ...any) {
 	log.Printf("[node] "+format, args...)
 }
 
+func (n *Node) buildNodeStatus() model.NodeStatus {
+	haveFree, gpBalance := n.ehClient.GetStatus()
+	maxGP := n.ehClient.GetMaxGPCost()
+	n.cfgMu.RLock()
+	st := model.NodeStatus{
+		HaveFreeQuota:        haveFree,
+		GPBalance:            gpBalance,
+		GPCostWillingness:    n.gpCostWillingness,
+		Paused:               n.paused,
+		FreeQuotaOnly:        n.freeQuotaOnly,
+		MaxGPCost:            &maxGP,
+		RemoteControlEnabled: n.remoteControlEnabled,
+		AllowCookieUpdate:    n.allowCookieUpdate,
+		SupportsGDataQuery:   true,
+	}
+	n.cfgMu.RUnlock()
+	return st
+}
+
 // refreshAndLogStatus refreshes EH status and reports it to the server.
 func (n *Node) refreshAndLogStatus(label string) error {
 	if err := n.ehClient.RefreshStatus(); err != nil {
 		n.logf("%s status refresh failed: %v", label, err)
 		return err
 	}
-	haveFree, gpBalance := n.ehClient.GetStatus()
-	n.logf("status %s: haveFreeQuota=%v, gpBalance=%d, willingness=%d", label, haveFree, gpBalance, n.gpCostWillingness)
-	if err := n.wsClient.SendNodeStatus(haveFree, gpBalance, n.gpCostWillingness); err != nil {
+	st := n.buildNodeStatus()
+	n.logf("status %s: haveFreeQuota=%v, gpBalance=%d, willingness=%d, paused=%v, freeOnly=%v, remoteCtrl=%v",
+		label, st.HaveFreeQuota, st.GPBalance, st.GPCostWillingness, st.Paused, st.FreeQuotaOnly, st.RemoteControlEnabled)
+	if err := n.wsClient.SendNodeStatusDetail(st); err != nil {
 		n.logf("failed to send node status: %v", err)
 	}
 	return nil

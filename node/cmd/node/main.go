@@ -39,10 +39,39 @@ func main() {
 		}
 	}()
 
+	// Load persisted runtime overrides from /data/node_overrides.json (if remote control was used previously)
+	effectiveCookie := cfg.EHentai.Cookie
+	effectiveMaxGP := cfg.EHentai.MaxGPCost
+	effectiveWillingness := cfg.Task.GPCostWillingness
+	initialPaused := false
+	initialFreeOnly := false
+
+	savedOv, ovErr := config.LoadOverrides(cfg.Database.Path)
+	if ovErr != nil {
+		log.Printf("Warning: failed to load persisted runtime overrides: %v", ovErr)
+	} else if savedOv != nil && cfg.RemoteControl.Enabled {
+		log.Printf("Loaded persisted runtime overrides from %s", config.OverridesPath(cfg.Database.Path))
+		if savedOv.MaxGPCost != nil && *savedOv.MaxGPCost >= -1 {
+			effectiveMaxGP = *savedOv.MaxGPCost
+		}
+		if savedOv.GPCostWillingness != nil && *savedOv.GPCostWillingness >= 1 && *savedOv.GPCostWillingness <= 5 {
+			effectiveWillingness = *savedOv.GPCostWillingness
+		}
+		if savedOv.Paused != nil {
+			initialPaused = *savedOv.Paused
+		}
+		if savedOv.FreeQuotaOnly != nil {
+			initialFreeOnly = *savedOv.FreeQuotaOnly
+		}
+		if savedOv.Cookie != nil && *savedOv.Cookie != "" && cfg.RemoteControl.AllowCookieUpdate {
+			effectiveCookie = *savedOv.Cookie
+		}
+	}
+
 	// Create EHentai client
 	ehClient, err := ehentai.NewClient(
-		cfg.EHentai.Cookie,
-		cfg.EHentai.MaxGPCost,
+		effectiveCookie,
+		effectiveMaxGP,
 		db,
 	)
 	if err != nil {
@@ -50,15 +79,27 @@ func main() {
 	}
 
 	// Create node
-	n := node.NewNode(
+	n := node.NewNodeWithRemoteControl(
 		cfg.Node.ID,
 		cfg.Node.Signature,
 		cfg.Server.URL,
 		ehClient,
 		db,
-		cfg.EHentai.MaxGPCost,
-		cfg.Task.GPCostWillingness,
+		effectiveMaxGP,
+		effectiveWillingness,
+		node.RemoteControlOptions{
+			Enabled:           cfg.RemoteControl.Enabled,
+			Secret:            cfg.RemoteControl.Secret,
+			AllowCookieUpdate: cfg.RemoteControl.AllowCookieUpdate,
+			DBPath:            cfg.Database.Path,
+			InitialPaused:     initialPaused,
+			InitialFreeOnly:   initialFreeOnly,
+		},
 	)
+	n.SetInitialOverrides(savedOv)
+	if cfg.RemoteControl.Enabled {
+		log.Printf("Zero-trust owner remote control ENABLED (allow_cookie_update=%v)", cfg.RemoteControl.AllowCookieUpdate)
+	}
 
 	// Start node
 	ctx, cancel := context.WithCancel(context.Background())

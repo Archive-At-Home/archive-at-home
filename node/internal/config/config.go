@@ -1,8 +1,11 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -35,6 +38,66 @@ type Config struct {
 		Enabled bool   `yaml:"enabled"` // Whether to enable the dashboard (default: false)
 		Address string `yaml:"address"` // Dashboard server address (default: :8090)
 	} `yaml:"dashboard"`
+
+	RemoteControl struct {
+		Enabled           bool   `yaml:"enabled"`             // Opt-in zero-trust remote config updates from node owner
+		Secret            string `yaml:"secret"`              // Owner-only local HMAC secret (NEVER sent to server)
+		AllowCookieUpdate bool   `yaml:"allow_cookie_update"` // Opt-in permission for signed remote cookie hot-reload
+	} `yaml:"remote_control"`
+}
+
+// RuntimeOverrides stores owner-authorized runtime config changes inside the writable /data directory
+// so changes survive container restarts even when config.yaml is mounted read-only (:ro).
+type RuntimeOverrides struct {
+	Paused            *bool   `json:"paused,omitempty"`
+	FreeQuotaOnly     *bool   `json:"free_quota_only,omitempty"`
+	GPCostWillingness *int    `json:"gp_cost_willingness,omitempty"`
+	MaxGPCost         *int    `json:"max_gp_cost,omitempty"`
+	Cookie            *string `json:"cookie,omitempty"`
+	UpdatedAt         int64   `json:"updated_at,omitempty"`
+}
+
+// OverridesPath returns the path to node_overrides.json beside the SQLite database file.
+func OverridesPath(dbPath string) string {
+	dir := filepath.Dir(dbPath)
+	if dir == "" {
+		dir = "."
+	}
+	return filepath.Join(dir, "node_overrides.json")
+}
+
+// LoadOverrides loads persisted runtime overrides if present.
+func LoadOverrides(dbPath string) (*RuntimeOverrides, error) {
+	path := OverridesPath(dbPath)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var ov RuntimeOverrides
+	if err := json.Unmarshal(data, &ov); err != nil {
+		return nil, err
+	}
+	return &ov, nil
+}
+
+// SaveOverrides atomically writes runtime overrides beside the database file with 0600 permissions.
+func SaveOverrides(dbPath string, ov *RuntimeOverrides) error {
+	path := OverridesPath(dbPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(ov, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // Load reads the configuration from a YAML file
@@ -67,6 +130,10 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Task.GPCostWillingness < 1 || cfg.Task.GPCostWillingness > 5 {
 		return nil, fmt.Errorf("task.gp_cost_willingness must be between 1 and 5")
+	}
+	cfg.RemoteControl.Secret = strings.TrimSpace(cfg.RemoteControl.Secret)
+	if cfg.RemoteControl.Enabled && len(cfg.RemoteControl.Secret) < 8 {
+		return nil, fmt.Errorf("remote_control.secret must be at least 8 characters when remote_control.enabled is true")
 	}
 
 	return &cfg, nil

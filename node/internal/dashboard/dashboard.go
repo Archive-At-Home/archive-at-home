@@ -99,6 +99,13 @@ func (d *Dashboard) UpdateConnectionStatus(connected bool) {
 	}
 }
 
+// UpdateMaxGPCost updates the displayed daily GP cap after hot-reload.
+func (d *Dashboard) UpdateMaxGPCost(maxGPCost int) {
+	d.mu.Lock()
+	d.stats.MaxGPCost = maxGPCost
+	d.mu.Unlock()
+}
+
 // GetStats returns a copy of the current stats
 func (d *Dashboard) GetStats() Stats {
 	d.mu.RLock()

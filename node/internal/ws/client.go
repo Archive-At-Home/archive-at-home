@@ -29,6 +29,8 @@ const (
 // MessageHandler handles incoming WebSocket messages
 type MessageHandler interface {
 	OnTaskAssignment(ctx context.Context, task *model.TaskAssignment)
+	OnNodeConfigUpdate(ctx context.Context, upd *model.NodeConfigUpdate)
+	OnGDataQuery(ctx context.Context, query *model.GDataQuery)
 	OnConnected()
 	OnDisconnected()
 }
@@ -197,13 +199,36 @@ func (c *Client) SendTaskResult(result *model.TaskResult) error {
 
 // SendNodeStatus reports the current node status to the server.
 func (c *Client) SendNodeStatus(haveFreeQuota bool, gpBalance, gpCostWillingness int) error {
+	return c.SendNodeStatusDetail(model.NodeStatus{
+		HaveFreeQuota:     haveFreeQuota,
+		GPBalance:         gpBalance,
+		GPCostWillingness: gpCostWillingness,
+	})
+}
+
+// SendNodeStatusDetail reports full node status including optional remote-control metadata.
+func (c *Client) SendNodeStatusDetail(status model.NodeStatus) error {
 	return c.sendJSON(model.Envelope{
-		Type: model.MsgTypeNodeStatus,
-		Payload: model.NodeStatus{
-			HaveFreeQuota:     haveFreeQuota,
-			GPBalance:         gpBalance,
-			GPCostWillingness: gpCostWillingness,
-		},
+		Type:    model.MsgTypeNodeStatus,
+		Payload: status,
+	})
+}
+
+// SendNodeConfigAck submits a NODE_CONFIG_ACK back to the server.
+func (c *Client) SendNodeConfigAck(ack *model.NodeConfigAck) error {
+	ack.NodeID = c.nodeID
+	return c.sendJSON(model.Envelope{
+		Type:    model.MsgTypeNodeConfigAck,
+		Payload: ack,
+	})
+}
+
+// SendGDataResult submits a GDATA_RESULT back to the server.
+func (c *Client) SendGDataResult(res *model.GDataResult) error {
+	res.NodeID = c.nodeID
+	return c.sendJSON(model.Envelope{
+		Type:    model.MsgTypeGDataResult,
+		Payload: res,
 	})
 }
 
@@ -335,6 +360,22 @@ func (c *Client) handleMessage(ctx context.Context, data []byte) {
 			return
 		}
 		c.handler.OnTaskAssignment(ctx, &task)
+
+	case model.MsgTypeNodeConfigUpdate:
+		var upd model.NodeConfigUpdate
+		if err := json.Unmarshal(env.Payload, &upd); err != nil {
+			log.Printf("[ws] bad NODE_CONFIG_UPDATE payload: %v", err)
+			return
+		}
+		c.handler.OnNodeConfigUpdate(ctx, &upd)
+
+	case model.MsgTypeGDataQuery:
+		var query model.GDataQuery
+		if err := json.Unmarshal(env.Payload, &query); err != nil {
+			log.Printf("[ws] bad GDATA_QUERY payload: %v", err)
+			return
+		}
+		go c.handler.OnGDataQuery(ctx, &query)
 
 	default:
 		log.Printf("[ws] unknown message type: %s", env.Type)

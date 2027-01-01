@@ -190,7 +190,11 @@ func (c *Client) doRequest(method, url string, body io.Reader) (*http.Response, 
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 
-	resp, err := c.httpClient.Do(req)
+	c.mu.RLock()
+	httpClient := c.httpClient
+	c.mu.RUnlock()
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -208,11 +212,62 @@ func (c *Client) doRequest(method, url string, body io.Reader) (*http.Response, 
 }
 
 func (c *Client) checkIgneous() error {
-	for _, ck := range c.jar.Cookies(exURL) {
+	c.mu.RLock()
+	jar := c.jar
+	c.mu.RUnlock()
+	for _, ck := range jar.Cookies(exURL) {
 		if ck.Name == "igneous" && ck.Value == "mystery" {
 			return ErrIgneousRevoked
 		}
 	}
+	return nil
+}
+
+// SetMaxGPCost hot-updates the daily GP cost limit (-1 for unlimited).
+func (c *Client) SetMaxGPCost(maxGPCost int) {
+	c.mu.Lock()
+	c.maxGPCost = maxGPCost
+	c.mu.Unlock()
+}
+
+// GetMaxGPCost returns the current daily GP cost limit.
+func (c *Client) GetMaxGPCost() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.maxGPCost
+}
+
+// UpdateCookie validates a new E-Hentai/ExHentai cookie and hot-swaps the client session if valid.
+func (c *Client) UpdateCookie(cookieStr string) error {
+	var memberID, passHash, configIgneous string
+	configCookies, _ := http.ParseCookie(cookieStr)
+	for _, ck := range configCookies {
+		switch ck.Name {
+		case "ipb_member_id":
+			memberID = ck.Value
+		case "ipb_pass_hash":
+			passHash = ck.Value
+		case "igneous":
+			configIgneous = ck.Value
+		}
+	}
+	if memberID == "" || passHash == "" {
+		return fmt.Errorf("cookie must contain ipb_member_id and ipb_pass_hash")
+	}
+
+	baseURL, jar, err := detectBaseURL(memberID, passHash, configIgneous)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	c.baseURL = baseURL
+	c.jar = jar
+	c.httpClient = &http.Client{
+		Jar:     jar,
+		Timeout: HTTPTimeout,
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -339,7 +394,10 @@ func (c *Client) calculateAvailableBalance(totalGP, recentGPCost int) int {
 // GetArchiveURL requests E-Hentai to generate an archive and returns the download URL, actual GP cost, and estimated size.
 // Note: This function only obtains the download link; it does NOT download the actual archive file.
 func (c *Client) GetArchiveURL(gid, token string) (archiveURL string, actualGP int, sizeMiB float64, err error) {
-	archiverURL := fmt.Sprintf("%s/archiver.php?gid=%s&token=%s", c.baseURL, gid, token)
+	c.mu.RLock()
+	baseURL := c.baseURL
+	c.mu.RUnlock()
+	archiverURL := fmt.Sprintf("%s/archiver.php?gid=%s&token=%s", baseURL, gid, token)
 
 	// First, check the cost
 	resp, err := c.doRequest("GET", archiverURL, nil)

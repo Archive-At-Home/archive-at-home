@@ -43,3 +43,15 @@ dashboard:
   # Format: :port or host:port
   # Default: :8090 (avoid conflict with server on :8080)
   address: ":8090"
+
+remote_control:
+  # Optional zero-trust remote config updates from the official website (/account -> My Nodes).
+  # The control secret stays ONLY on your node and in your browser (never sent to the server).
+  # Even platform administrators cannot modify your node parameters without this secret.
+  enabled: false
+
+  # Owner-only HMAC secret (at least 8 characters when enabled: true)
+  secret: ""
+
+  # Keep false unless you explicitly want to hot-update ehentai.cookie from the web panel
+  allow_cookie_update: false

@@ -1,0 +1,6 @@
+bin/
+data/
+config.yaml
+*.db
+*.log
+.DS_Store
