@@ -1,16 +1,21 @@
 services:
   node:
-    # Docker Hub（通用 / NAS 面板可搜 archive-at-home-node）
+    # Docker Hub（通用 / 爱快 / NAS 面板可搜 archive-at-home-node）
     image: 1235789gzy1/archive-at-home-node:latest
     # 或使用 GitHub Container Registry (GHCR)：
     # image: ghcr.io/archive-at-home/archive-at-home/node:latest
-    volumes:
-      - ./config.yaml:/config.yaml:ro  # Mount config file (read-only)
-      - node_data:/data                # Persist SQLite database
+    container_name: aah-node
     restart: unless-stopped
-    # Optional: expose local dashboard
+    volumes:
+      # 推荐单目录挂载：首次启动会自动生成 /data/config.yaml 模板，并与数据库 /data/db.db 存放在同一目录
+      - ./data:/data
+      # 若习惯单文件挂载，也可改为：
+      # - ./config.yaml:/config.yaml:ro
+    # 可选：若不想写配置文件，也可直接通过环境变量启动
+    # environment:
+    #   AAH_NODE_ID: "node-001"
+    #   AAH_NODE_SIGNATURE: "base64-signature"
+    #   AAH_EHENTAI_COOKIE: "ipb_member_id=...; ipb_pass_hash=...; igneous=..."
+    #   AAH_MAX_GP_COST: "-1" # 0=仅免费模式
     ports:
-      - "8090:8090"
-
-volumes:
-  node_data:
+      - "8090:8090" # 可选：本地监控面板

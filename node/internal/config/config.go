@@ -2,13 +2,21 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+// DefaultServerURL is the official Archive-at-Home WebSocket endpoint.
+const DefaultServerURL = "wss://api.archive-at-home.org/ws"
+
+// ErrConfigNeedsSetup indicates the config file is missing required fields or still contains template placeholders.
+var ErrConfigNeedsSetup = errors.New("config needs setup")
 
 // Config holds the node configuration
 type Config struct {
@@ -18,12 +26,12 @@ type Config struct {
 	} `yaml:"node"`
 
 	Server struct {
-		URL string `yaml:"url"` // WebSocket server URL (e.g., ws://localhost:8080/ws)
+		URL string `yaml:"url"` // WebSocket server URL (e.g., wss://api.archive-at-home.org/ws)
 	} `yaml:"server"`
 
 	EHentai struct {
 		Cookie    string `yaml:"cookie"`      // EHentai cookie (ipb_member_id=xxx; ipb_pass_hash=xxx; optionally igneous=xxx)
-		MaxGPCost int    `yaml:"max_gp_cost"` // Maximum GP cost per day (-1 for unlimited)
+		MaxGPCost int    `yaml:"max_gp_cost"` // Maximum GP cost per day (-1 for unlimited, 0 for free-quota-only)
 	} `yaml:"ehentai"`
 
 	Task struct {
@@ -31,11 +39,11 @@ type Config struct {
 	} `yaml:"task"`
 
 	Database struct {
-		Path string `yaml:"path"` // SQLite database path (default: ./data/db.db)
+		Path string `yaml:"path"` // SQLite database path (default: /data/db.db or ./data/db.db)
 	} `yaml:"database"`
 
 	Dashboard struct {
-		Enabled bool   `yaml:"enabled"` // Whether to enable the dashboard (default: false)
+		Enabled bool   `yaml:"enabled"` // Whether to enable the dashboard (default: true)
 		Address string `yaml:"address"` // Dashboard server address (default: :8090)
 	} `yaml:"dashboard"`
 
@@ -100,6 +108,255 @@ func SaveOverrides(dbPath string, ov *RuntimeOverrides) error {
 	return os.Rename(tmp, path)
 }
 
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func isExistingDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// BuildDefaultTemplate generates an editable config.yaml template.
+func BuildDefaultTemplate(dbPath string) string {
+	if strings.TrimSpace(dbPath) == "" {
+		dbPath = "./data/db.db"
+	}
+	return fmt.Sprintf(`# Archive-at-Home Node 配置文件
+# 填完 node.id、node.signature、ehentai.cookie 后保存，程序将在 10 秒内自动检测并启动（或重启容器）
+
+server:
+  url: "%s"
+
+node:
+  # 联系平台管理员获取节点 ID 与 ED25519 签名
+  id: "node-001"
+  signature: "SIGNATURE_HERE"
+
+ehentai:
+  # 至少包含 ipb_member_id=...; ipb_pass_hash=...; （非捐赠账号建议补充 igneous=...）
+  cookie: ""
+  # 每日 GP 消耗上限：-1=不限制，0=仅使用免费配额（不消耗 GP）
+  max_gp_cost: -1
+
+task:
+  # GP 消耗意愿（1-5），越高越优先被分配 GP 任务
+  gp_cost_willingness: 3
+
+database:
+  path: "%s"
+
+dashboard:
+  enabled: true
+  address: ":8090"
+
+# 可选：启用节点主官网远程调参（零信任 HMAC-SHA256，仅节点主本人持有 secret）
+remote_control:
+  enabled: false
+  secret: ""
+  allow_cookie_update: false
+`, DefaultServerURL, dbPath)
+}
+
+// CandidatePaths returns ordered candidate config paths.
+func CandidatePaths(explicitPath string) []string {
+	if p := strings.TrimSpace(explicitPath); p != "" {
+		return []string{p}
+	}
+	if envPath := strings.TrimSpace(os.Getenv("CONFIG_PATH")); envPath != "" {
+		return []string{envPath}
+	}
+	return []string{
+		"config.yaml",
+		"/data/config.yaml",
+		"/config/config.yaml",
+		"./data/config.yaml",
+	}
+}
+
+// ResolveOrInit locates an existing config.yaml across common paths;
+// if none exists, it creates a starter template in /data/config.yaml (Docker) or ./config.yaml (binary).
+func ResolveOrInit(explicitPath string) (resolvedPath string, created bool, err error) {
+	for _, p := range CandidatePaths(explicitPath) {
+		if isRegularFile(p) {
+			return p, false, nil
+		}
+	}
+
+	target := strings.TrimSpace(explicitPath)
+	if target == "" {
+		target = strings.TrimSpace(os.Getenv("CONFIG_PATH"))
+	}
+	if target == "" {
+		switch {
+		case isExistingDir("/data"):
+			target = "/data/config.yaml"
+		case isExistingDir("/config"):
+			target = "/config/config.yaml"
+		default:
+			target = "config.yaml"
+		}
+	}
+
+	if isExistingDir(target) {
+		return target, false, fmt.Errorf("%s is a directory, not a file (mount a directory to /data or /config instead, or mount a file to /config.yaml)", target)
+	}
+
+	dbPath := "./data/db.db"
+	if strings.HasPrefix(target, "/data/") || isExistingDir("/data") {
+		dbPath = "/data/db.db"
+	}
+
+	dir := filepath.Dir(target)
+	if dir != "" && dir != "." {
+		if mkErr := os.MkdirAll(dir, 0755); mkErr != nil {
+			return target, false, fmt.Errorf("create config directory %s: %w", dir, mkErr)
+		}
+	}
+
+	if writeErr := os.WriteFile(target, []byte(BuildDefaultTemplate(dbPath)), 0644); writeErr != nil {
+		return target, false, fmt.Errorf("write starter config %s: %w", target, writeErr)
+	}
+	return target, true, nil
+}
+
+// HasEnvConfig reports whether required AAH_* environment variables are provided.
+func HasEnvConfig() bool {
+	return strings.TrimSpace(os.Getenv("AAH_NODE_ID")) != "" &&
+		strings.TrimSpace(os.Getenv("AAH_NODE_SIGNATURE")) != "" &&
+		strings.TrimSpace(os.Getenv("AAH_EHENTAI_COOKIE")) != ""
+}
+
+// LoadFromEnv loads configuration directly from AAH_* environment variables (ideal for NAS / iKuai GUI).
+func LoadFromEnv() (*Config, error) {
+	var cfg Config
+	cfg.Node.ID = strings.TrimSpace(os.Getenv("AAH_NODE_ID"))
+	cfg.Node.Signature = strings.TrimSpace(os.Getenv("AAH_NODE_SIGNATURE"))
+	cfg.Server.URL = strings.TrimSpace(os.Getenv("AAH_SERVER_URL"))
+	if cfg.Server.URL == "" {
+		cfg.Server.URL = DefaultServerURL
+	}
+	cfg.EHentai.Cookie = strings.TrimSpace(os.Getenv("AAH_EHENTAI_COOKIE"))
+	cfg.EHentai.MaxGPCost = -1
+	if v := strings.TrimSpace(os.Getenv("AAH_MAX_GP_COST")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AAH_MAX_GP_COST: %w", err)
+		}
+		cfg.EHentai.MaxGPCost = n
+	}
+
+	cfg.Task.GPCostWillingness = 3
+	if v := strings.TrimSpace(os.Getenv("AAH_GP_WILLINGNESS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AAH_GP_WILLINGNESS: %w", err)
+		}
+		cfg.Task.GPCostWillingness = n
+	}
+
+	cfg.Database.Path = strings.TrimSpace(os.Getenv("AAH_DB_PATH"))
+	if cfg.Database.Path == "" {
+		if isExistingDir("/data") {
+			cfg.Database.Path = "/data/db.db"
+		} else {
+			cfg.Database.Path = "./data/db.db"
+		}
+	}
+
+	cfg.Dashboard.Enabled = true
+	if v := strings.TrimSpace(os.Getenv("AAH_DASHBOARD_ENABLED")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AAH_DASHBOARD_ENABLED: %w", err)
+		}
+		cfg.Dashboard.Enabled = b
+	}
+	cfg.Dashboard.Address = strings.TrimSpace(os.Getenv("AAH_DASHBOARD_ADDR"))
+	if cfg.Dashboard.Address == "" {
+		cfg.Dashboard.Address = ":8090"
+	}
+
+	if v := strings.TrimSpace(os.Getenv("AAH_REMOTE_CONTROL_ENABLED")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AAH_REMOTE_CONTROL_ENABLED: %w", err)
+		}
+		cfg.RemoteControl.Enabled = b
+	}
+	cfg.RemoteControl.Secret = strings.TrimSpace(os.Getenv("AAH_REMOTE_CONTROL_SECRET"))
+	if v := strings.TrimSpace(os.Getenv("AAH_REMOTE_CONTROL_ALLOW_COOKIE")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AAH_REMOTE_CONTROL_ALLOW_COOKIE: %w", err)
+		}
+		cfg.RemoteControl.AllowCookieUpdate = b
+	}
+
+	if err := validateConfig(&cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func isPlaceholder(val string, samples ...string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return true
+	}
+	for _, s := range samples {
+		if strings.EqualFold(v, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateConfig(cfg *Config) error {
+	cfg.Node.ID = strings.TrimSpace(cfg.Node.ID)
+	cfg.Node.Signature = strings.TrimSpace(cfg.Node.Signature)
+	cfg.Server.URL = strings.TrimSpace(cfg.Server.URL)
+	cfg.EHentai.Cookie = strings.TrimSpace(cfg.EHentai.Cookie)
+	cfg.Database.Path = strings.TrimSpace(cfg.Database.Path)
+	cfg.Dashboard.Address = strings.TrimSpace(cfg.Dashboard.Address)
+	cfg.RemoteControl.Secret = strings.TrimSpace(cfg.RemoteControl.Secret)
+
+	if cfg.Server.URL == "" {
+		cfg.Server.URL = DefaultServerURL
+	}
+	if cfg.Database.Path == "" {
+		if isExistingDir("/data") {
+			cfg.Database.Path = "/data/db.db"
+		} else {
+			cfg.Database.Path = "./data/db.db"
+		}
+	}
+	if cfg.Task.GPCostWillingness == 0 {
+		cfg.Task.GPCostWillingness = 3
+	}
+	if cfg.Dashboard.Address == "" {
+		cfg.Dashboard.Address = ":8090"
+	}
+
+	if cfg.Node.ID == "" {
+		return fmt.Errorf("%w: node.id is required", ErrConfigNeedsSetup)
+	}
+	if isPlaceholder(cfg.Node.Signature, "SIGNATURE_HERE", "base64-signature") {
+		return fmt.Errorf("%w: node.signature is required (replace placeholder with your ED25519 signature)", ErrConfigNeedsSetup)
+	}
+	if isPlaceholder(cfg.EHentai.Cookie, "your-ehentai-cookie") {
+		return fmt.Errorf("%w: ehentai.cookie is required", ErrConfigNeedsSetup)
+	}
+	if cfg.Task.GPCostWillingness < 1 || cfg.Task.GPCostWillingness > 5 {
+		return fmt.Errorf("task.gp_cost_willingness must be between 1 and 5")
+	}
+	if cfg.RemoteControl.Enabled && len(cfg.RemoteControl.Secret) < 8 {
+		return fmt.Errorf("remote_control.secret must be at least 8 characters when remote_control.enabled is true")
+	}
+	return nil
+}
+
 // Load reads the configuration from a YAML file
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -112,28 +369,8 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config file: %w", err)
 	}
 
-	// Validate required fields
-	if cfg.Node.ID == "" {
-		return nil, fmt.Errorf("node.id is required")
-	}
-	if cfg.Node.Signature == "" {
-		return nil, fmt.Errorf("node.signature is required")
-	}
-	if cfg.Server.URL == "" {
-		return nil, fmt.Errorf("server.url is required")
-	}
-	if cfg.EHentai.Cookie == "" {
-		return nil, fmt.Errorf("ehentai.cookie is required")
-	}
-	if cfg.Database.Path == "" {
-		return nil, fmt.Errorf("database.path is required")
-	}
-	if cfg.Task.GPCostWillingness < 1 || cfg.Task.GPCostWillingness > 5 {
-		return nil, fmt.Errorf("task.gp_cost_willingness must be between 1 and 5")
-	}
-	cfg.RemoteControl.Secret = strings.TrimSpace(cfg.RemoteControl.Secret)
-	if cfg.RemoteControl.Enabled && len(cfg.RemoteControl.Secret) < 8 {
-		return nil, fmt.Errorf("remote_control.secret must be at least 8 characters when remote_control.enabled is true")
+	if err := validateConfig(&cfg); err != nil {
+		return nil, err
 	}
 
 	return &cfg, nil

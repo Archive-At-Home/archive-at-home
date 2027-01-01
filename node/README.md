@@ -51,9 +51,15 @@ remote_control:
 
 ### 3. 启动与升级
 
-#### 方式一：Docker Compose（推荐）
+#### 方式一：Docker / 爱快 / NAS（推荐）
 
-参考 [`docker-compose.yml`](./docker-compose.yml)（可按网络环境选用 Docker Hub 或 GHCR 镜像）：
+支持三种零门槛配置方式（按需任选其一）：
+
+1. **单目录挂载（爱快 / 群晖 / 飞牛最推荐）**：只需将宿主机任意目录映射到容器 **`/data`**。首次启动若未检测到配置文件，会自动生成 **`/data/config.yaml`** 模板并静默等待（不崩溃重启），编辑填入凭证保存后 10 秒内自动上线！
+2. **单文件 / 独立配置目录挂载**：将宿主机 `config.yaml` 映射到 **`/config.yaml`**（或目录映射到 **`/config`**）。
+3. **纯环境变量（免配置文件）**：挂载 `/data` 持久化数据库，直接在容器面板填入 `AAH_NODE_ID`、`AAH_NODE_SIGNATURE`、`AAH_EHENTAI_COOKIE`（可选 `AAH_MAX_GP_COST=0` 开启仅免费模式、`AAH_GP_WILLINGNESS=3`）。
+
+使用 Docker Compose（参考 [`docker-compose.yml`](./docker-compose.yml)）：
 
 ```bash
 # 启动

@@ -10,8 +10,7 @@ node:
 
 server:
   # WebSocket server URL
-  # Example: ws://localhost:8080/ws or wss://example.com/ws
-  url: "ws://localhost:8080/ws"
+  url: "wss://api.archive-at-home.org/ws"
 
 ehentai:
   # EHentai cookie for authentication

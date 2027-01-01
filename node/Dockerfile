@@ -21,10 +21,12 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata \
-    && mkdir -p /data
+    && mkdir -p /data /config
 
 COPY --from=builder /out/archive-at-home-node /node
+COPY config.yaml.example /config.yaml.example
 
 WORKDIR /
+VOLUME ["/data"]
 EXPOSE 8090
 ENTRYPOINT ["/node"]
