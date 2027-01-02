@@ -1,5 +1,8 @@
 # Changelog / 更新日志
 
+## v0.8.5 (2027-01-02)
+- **Cookie 全格式容错自动提取**：重写 `ehentai.cookie` 与远程热更新 Cookie 的解析器（`ExtractAuthCookies`），自动从完整浏览器 Cookie（含 `cf_clearance`、`star`、`hath_perks`、`sk` 等无关字段）、带 `Cookie:` 前缀、多行粘贴、Cookie-Editor JSON 数组、Netscape `cookies.txt` 制表符格式中精准提取 `ipb_member_id`、`ipb_pass_hash`（及可选 `igneous`），不再因无关字段或换行导致解析失败，同时自动过滤过期/冗余字段与 `igneous=mystery`。
+
 ## v0.8.4 (2027-01-02)
 - **新增轻量 `/s/` 单页元数据代查（`SAMPLE_QUERY`）**：与现有 `GDATA_QUERY` 同构，支持主控/官方 Bot 在中转站受地区限制时通过在线节点 WebSocket 代抓公开 `/s/` 页面 HTML（仅拉取约 4 KB 文本、回传约 200 B JSON，**绝不下载或上传任何图片**，不消耗节点 Cookie 或 GP，自动继承 `ehentai.proxy` 配置）。
 - **状态上报扩展**：`NODE_STATUS` 新增 `supports_sample_query` 能力标识，方便主控自动发现并多节点容灾轮询。

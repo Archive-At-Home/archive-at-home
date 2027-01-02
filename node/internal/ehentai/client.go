@@ -1,6 +1,7 @@
 package ehentai
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -34,6 +35,8 @@ var (
 	estimatedSizePattern = regexp.MustCompile(`Estimated\s*Size:.*?<strong>(.*?)</strong>`)
 	redirectURLPattern   = regexp.MustCompile(`document\.location = "(.*?)";`)
 	homeGalleryPattern   = regexp.MustCompile(regexp.QuoteMeta(BaseURL) + `/g/(\d+)/([0-9a-f]{10})`)
+	cookiePairPattern    = regexp.MustCompile(`(?i)\b(ipb_member_id|ipb_pass_hash|igneous)\s*=\s*"?([^";\s\r\n,]+)"?`)
+	cookieTabPattern     = regexp.MustCompile(`(?im)\b(ipb_member_id|ipb_pass_hash|igneous)\t([^\t\r\n]+)`)
 
 	exURL, _ = url.Parse(ExBaseURL)
 
@@ -116,21 +119,102 @@ func NewClient(cookieStr string, maxGPCost int, db *database.DB) (*Client, error
 	return NewClientWithProxy(cookieStr, maxGPCost, "", db)
 }
 
-// NewClientWithProxy creates a new EHentai client with an optional dedicated proxy URL for E-Hentai/ExHentai.
-func NewClientWithProxy(cookieStr string, maxGPCost int, proxyURL string, db *database.DB) (*Client, error) {
-	var memberID, passHash, configIgneous string
+// ExtractAuthCookies tolerantly extracts ipb_member_id, ipb_pass_hash, and optional igneous
+// from any common browser/extension cookie format:
+//   - Standard or full browser Cookie string (including Cookie: prefix, cf_clearance, star, hath_perks, newlines)
+//   - Cookie-Editor / EditThisCookie JSON array: [{"name":"ipb_member_id","value":"..."}]
+//   - Flat JSON object: {"ipb_member_id":"...","ipb_pass_hash":"..."}
+//   - Netscape cookies.txt / DevTools tab-separated lines
+func ExtractAuthCookies(raw string) (memberID, passHash, igneous string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", ""
+	}
 
-	configCookies, _ := http.ParseCookie(cookieStr)
-	for _, c := range configCookies {
-		switch c.Name {
+	assign := func(name, val string) {
+		k := strings.ToLower(strings.TrimSpace(name))
+		v := strings.Trim(strings.TrimSpace(val), `"'`)
+		if v == "" {
+			return
+		}
+		switch k {
 		case "ipb_member_id":
-			memberID = c.Value
+			if memberID == "" {
+				memberID = v
+			}
 		case "ipb_pass_hash":
-			passHash = c.Value
+			if passHash == "" {
+				passHash = v
+			}
 		case "igneous":
-			configIgneous = c.Value
+			if igneous == "" && !strings.EqualFold(v, "mystery") {
+				igneous = v
+			}
 		}
 	}
+
+	// 1. JSON array (Cookie-Editor) or flat JSON object
+	if strings.HasPrefix(trimmed, "[") {
+		var items []struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &items); err == nil {
+			for _, it := range items {
+				assign(it.Name, it.Value)
+			}
+		}
+	} else if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+			for k, v := range obj {
+				if s, ok := v.(string); ok {
+					assign(k, s)
+				} else if f, ok := v.(float64); ok {
+					assign(k, strconv.FormatInt(int64(f), 10))
+				}
+			}
+		}
+	}
+
+	// 2. Standard RFC 6265 Cookie header (strip optional "Cookie:" prefix and normalize newlines)
+	if memberID == "" || passHash == "" {
+		cleaned := strings.TrimSpace(trimmed)
+		if len(cleaned) >= 7 && strings.EqualFold(cleaned[:7], "cookie:") {
+			cleaned = strings.TrimSpace(cleaned[7:])
+		}
+		singleLine := strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ").Replace(cleaned)
+		if parsed, err := http.ParseCookie(singleLine); err == nil {
+			for _, c := range parsed {
+				assign(c.Name, c.Value)
+			}
+		}
+	}
+
+	// 3. Tolerant key=value regex fallback (ignores invalid characters in unrelated cookies like cf_clearance/hath_perks)
+	if memberID == "" || passHash == "" || igneous == "" {
+		for _, m := range cookiePairPattern.FindAllStringSubmatch(trimmed, -1) {
+			if len(m) >= 3 {
+				assign(m[1], m[2])
+			}
+		}
+	}
+
+	// 4. Netscape cookies.txt / DevTools tab-separated fallback
+	if memberID == "" || passHash == "" || igneous == "" {
+		for _, m := range cookieTabPattern.FindAllStringSubmatch(trimmed, -1) {
+			if len(m) >= 3 {
+				assign(m[1], m[2])
+			}
+		}
+	}
+
+	return memberID, passHash, igneous
+}
+
+// NewClientWithProxy creates a new EHentai client with an optional dedicated proxy URL for E-Hentai/ExHentai.
+func NewClientWithProxy(cookieStr string, maxGPCost int, proxyURL string, db *database.DB) (*Client, error) {
+	memberID, passHash, configIgneous := ExtractAuthCookies(cookieStr)
 
 	if memberID == "" || passHash == "" {
 		return nil, fmt.Errorf("cookie must contain ipb_member_id and ipb_pass_hash")
@@ -301,18 +385,7 @@ func (c *Client) GetMaxGPCost() int {
 
 // UpdateCookie validates a new E-Hentai/ExHentai cookie and hot-swaps the client session if valid.
 func (c *Client) UpdateCookie(cookieStr string) error {
-	var memberID, passHash, configIgneous string
-	configCookies, _ := http.ParseCookie(cookieStr)
-	for _, ck := range configCookies {
-		switch ck.Name {
-		case "ipb_member_id":
-			memberID = ck.Value
-		case "ipb_pass_hash":
-			passHash = ck.Value
-		case "igneous":
-			configIgneous = ck.Value
-		}
-	}
+	memberID, passHash, configIgneous := ExtractAuthCookies(cookieStr)
 	if memberID == "" || passHash == "" {
 		return fmt.Errorf("cookie must contain ipb_member_id and ipb_pass_hash")
 	}
