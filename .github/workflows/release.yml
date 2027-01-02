@@ -142,11 +142,23 @@ jobs:
           pattern: node-binary-*
           path: artifacts
 
+      - name: Extract Changelog Section
+        run: |
+          awk -v tag="${{ github.ref_name }}" '
+            $0 ~ "^## " tag "([[:space:]]|$)" { found=1; next }
+            /^## / && found { exit }
+            found { print }
+          ' node/CHANGELOG.md > release_notes.md
+          if [ ! -s release_notes.md ]; then
+            echo "Release ${{ github.ref_name }}" > release_notes.md
+          fi
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
           draft: false
           prerelease: false
+          body_path: release_notes.md
           generate_release_notes: true
           files: |
             artifacts/node-binary-*/*.tar.gz

@@ -31,6 +31,7 @@ type MessageHandler interface {
 	OnTaskAssignment(ctx context.Context, task *model.TaskAssignment)
 	OnNodeConfigUpdate(ctx context.Context, upd *model.NodeConfigUpdate)
 	OnGDataQuery(ctx context.Context, query *model.GDataQuery)
+	OnSampleQuery(ctx context.Context, query *model.SampleQuery)
 	OnConnected()
 	OnDisconnected()
 }
@@ -232,6 +233,15 @@ func (c *Client) SendGDataResult(res *model.GDataResult) error {
 	})
 }
 
+// SendSampleResult submits a SAMPLE_RESULT back to the server.
+func (c *Client) SendSampleResult(res *model.SampleResult) error {
+	res.NodeID = c.nodeID
+	return c.sendJSON(model.Envelope{
+		Type:    model.MsgTypeSampleResult,
+		Payload: res,
+	})
+}
+
 func (c *Client) sendJSON(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -376,6 +386,14 @@ func (c *Client) handleMessage(ctx context.Context, data []byte) {
 			return
 		}
 		go c.handler.OnGDataQuery(ctx, &query)
+
+	case model.MsgTypeSampleQuery:
+		var query model.SampleQuery
+		if err := json.Unmarshal(env.Payload, &query); err != nil {
+			log.Printf("[ws] bad SAMPLE_QUERY payload: %v", err)
+			return
+		}
+		go c.handler.OnSampleQuery(ctx, &query)
 
 	default:
 		log.Printf("[ws] unknown message type: %s", env.Type)

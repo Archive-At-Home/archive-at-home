@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
+	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +36,12 @@ const (
 
 	// Anti-replay timestamp tolerance for signed remote config commands
 	remoteConfigMaxSkew = 5 * time.Minute
+)
+
+var (
+	sampleURLPattern  = regexp.MustCompile(`(?i)^https://e[-x]hentai\.org/s/[0-9a-f]{10}/\d+-\d+/?$`)
+	galleryURLPattern = regexp.MustCompile(`(?i)https://e[-x]hentai\.org/g/(\d+)/([0-9a-f]{10})`)
+	sampleImgPattern  = regexp.MustCompile(`(?i)id="img"[^>]*\ssrc="([^"]+)"`)
 )
 
 // RemoteControlOptions configures remote parameter updates from the node owner.
@@ -279,6 +288,84 @@ func (n *Node) OnGDataQuery(ctx context.Context, q *model.GDataQuery) {
 	res.Success = true
 	res.Posted = postedUnix
 	res.Filesize = meta.Filesize
+	send()
+}
+
+// OnSampleQuery fetches ONLY the lightweight public /s/ HTML text (~4 KB) using a cookie-free
+// HTTP client (inheriting ehentai.proxy if configured) and extracts gallery link + image URL.
+// It NEVER downloads or uploads any image bytes, keeping node bandwidth usage near zero.
+func (n *Node) OnSampleQuery(ctx context.Context, q *model.SampleQuery) {
+	res := &model.SampleResult{
+		RequestID: q.RequestID,
+		NodeID:    n.nodeID,
+	}
+	send := func() {
+		if err := n.wsClient.SendSampleResult(res); err != nil {
+			n.logf("failed to send SAMPLE_RESULT req=%s: %v", q.RequestID, err)
+		}
+	}
+
+	rawURL := strings.TrimSpace(q.SampleURL)
+	if !sampleURLPattern.MatchString(rawURL) {
+		res.Error = "invalid sample url"
+		send()
+		return
+	}
+	targetURL := strings.Replace(rawURL, "exhentai.org", "e-hentai.org", 1)
+
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		res.Error = err.Error()
+		send()
+		return
+	}
+	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+	httpReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+
+	client := n.ehClient.NewPublicHTTPClient(8 * time.Second)
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		res.Error = fmt.Sprintf("http request failed: %v", err)
+		send()
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		res.Error = fmt.Sprintf("sample page status code: %d", resp.StatusCode)
+		send()
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		res.Error = fmt.Sprintf("read body failed: %v", err)
+		send()
+		return
+	}
+	page := string(bodyBytes)
+
+	gm := galleryURLPattern.FindStringSubmatch(page)
+	if len(gm) < 3 {
+		if strings.Contains(strings.ToLower(page), "invalid page") {
+			res.Error = "invalid page"
+		} else {
+			res.Error = "gallery link not found in sample page"
+		}
+		send()
+		return
+	}
+
+	res.Success = true
+	res.GalleryID = gm[1]
+	res.GalleryKey = gm[2]
+	res.GalleryURL = fmt.Sprintf("https://e-hentai.org/g/%s/%s/", gm[1], gm[2])
+	if im := sampleImgPattern.FindStringSubmatch(page); len(im) >= 2 {
+		res.ImgURL = html.UnescapeString(strings.TrimSpace(im[1]))
+	}
 	send()
 }
 
@@ -586,6 +673,7 @@ func (n *Node) buildNodeStatus() model.NodeStatus {
 		RemoteControlRequireSignature: n.remoteControlEnabled && n.remoteControlRequireSignature,
 		AllowCookieUpdate:             n.allowCookieUpdate,
 		SupportsGDataQuery:            true,
+		SupportsSampleQuery:           true,
 	}
 	n.cfgMu.RUnlock()
 	return st

@@ -17,12 +17,14 @@ const (
 	MsgTypeTaskAssignment   MsgType = "TASK_ASSIGNMENT"
 	MsgTypeNodeConfigUpdate MsgType = "NODE_CONFIG_UPDATE"
 	MsgTypeGDataQuery       MsgType = "GDATA_QUERY"
+	MsgTypeSampleQuery      MsgType = "SAMPLE_QUERY"
 
 	// Node → Server
 	MsgTypeTaskResult    MsgType = "TASK_RESULT"
 	MsgTypeNodeStatus    MsgType = "NODE_STATUS"
 	MsgTypeNodeConfigAck MsgType = "NODE_CONFIG_ACK"
 	MsgTypeGDataResult   MsgType = "GDATA_RESULT"
+	MsgTypeSampleResult  MsgType = "SAMPLE_RESULT"
 )
 
 // Envelope is the top-level WebSocket frame
@@ -61,6 +63,7 @@ type NodeStatus struct {
 	RemoteControlRequireSignature bool `json:"remote_control_require_signature"`
 	AllowCookieUpdate             bool `json:"allow_cookie_update,omitempty"`
 	SupportsGDataQuery            bool `json:"supports_gdata_query,omitempty"`
+	SupportsSampleQuery           bool `json:"supports_sample_query,omitempty"`
 }
 
 // GDataQuery requests the node to fetch public E-Hentai gdata metadata as a failover relay.
@@ -78,6 +81,25 @@ type GDataResult struct {
 	Posted    int64  `json:"posted,omitempty"`
 	Filesize  int64  `json:"filesize,omitempty"`
 	Error     string `json:"error,omitempty"`
+}
+
+// SampleQuery requests the node to fetch ONLY the lightweight public /s/ HTML page
+// (~4 KB text, never downloads images) and extract gallery metadata + image URL.
+type SampleQuery struct {
+	RequestID string `json:"request_id"`
+	SampleURL string `json:"sample_url"`
+}
+
+// SampleResult returns the extracted gallery link and H@H image URL from a /s/ page.
+type SampleResult struct {
+	RequestID  string `json:"request_id"`
+	NodeID     string `json:"node_id,omitempty"`
+	Success    bool   `json:"success"`
+	GalleryURL string `json:"gallery_url,omitempty"`
+	GalleryID  string `json:"gallery_id,omitempty"`
+	GalleryKey string `json:"gallery_key,omitempty"`
+	ImgURL     string `json:"img_url,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // NodeConfigUpdate is an owner-signed remote configuration command.
